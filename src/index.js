@@ -6,7 +6,7 @@ import jwt from 'jsonwebtoken';
 import { ObjectId } from 'mongodb';
 import { getDb, initDb } from './db.js';
 import { startBridge, refreshBridgeProjects } from './mqttBridge.js';
-import { initFcm } from './fcm.js';
+import { initFcm, isFcmEnabled, sendToTokens } from './fcm.js';
 
 dotenv.config();
 
@@ -197,6 +197,34 @@ app.post('/devices/prune', authMiddleware, async (req, res) => {
       }
     }
     res.json({ ok: true, removed });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Send a one-off test push to the signed-in account's own registered
+// devices, bypassing MQTT/threshold logic entirely -- lets any account
+// (including read-only restricted ones) confirm notification delivery.
+app.post('/notify-test', authMiddleware, async (req, res) => {
+  try {
+    if (!isFcmEnabled()) return res.status(503).json({ ok: false, error: 'FCM not configured on server' });
+    const db = await getDb();
+    const devices = await db.collection('devices').find({ userId: req.user.uid }, { projection: { _id: 0, token: 1 } }).toArray();
+    const tokens = Array.from(new Set(devices.map(d => d.token).filter(Boolean)));
+    if (!tokens.length) return res.status(404).json({ ok: false, error: 'No registered devices for this account' });
+    const ts = new Date();
+    const result = await sendToTokens(tokens, {
+      data: {
+        title: 'Test notification',
+        body: `Sent to ${req.user.email || 'this account'} at ${ts.toLocaleTimeString()}`,
+        projectId: 'test',
+        projectName: 'Test',
+        ts: ts.toISOString(),
+        messageId: `test:${Date.now()}`,
+      },
+    }, { android: { collapseKey: 'test' } });
+    if (!result.ok) return res.status(502).json({ ok: false, error: result.error });
+    res.json({ ok: true, sentTo: tokens.length });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
