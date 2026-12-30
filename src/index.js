@@ -451,6 +451,30 @@ app.post('/admin/accounts', authMiddleware, requireAdmin, async (req, res) => {
   }
 });
 
+// Look up the groups an existing account currently owns, so the admin can
+// pick which of ITS groups to keep access to before claiming it (the admin
+// may not own any groups of its own yet, e.g. right after promoting a fresh
+// account to admin).
+app.get('/admin/accounts/lookup', authMiddleware, requireAdmin, async (req, res) => {
+  try {
+    const email = (req.query.email || '').toString().trim();
+    if (!email) return res.status(400).json({ ok: false, error: 'email required' });
+    const db = await getDb();
+    const targetUser = await findUserByEmail(db, email);
+    if (!targetUser) return res.status(404).json({ ok: false, error: 'no account with that email' });
+    if (targetUser._id.toString() === req.user.uid) {
+      return res.status(400).json({ ok: false, error: 'that is your own account' });
+    }
+    const groups = await db.collection('groups')
+      .find({ userId: targetUser._id.toString() })
+      .project({ id: 1, name: 1, _id: 0 })
+      .toArray();
+    res.json({ ok: true, groups });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
 // Convert an existing, independent account into a restricted account owned
 // by the calling admin: merges everything that account already owned into
 // the admin's own data (so the admin sees it regardless of scope), then
