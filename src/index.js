@@ -451,6 +451,53 @@ app.post('/admin/accounts', authMiddleware, requireAdmin, async (req, res) => {
   }
 });
 
+// Convert an existing, independent account into a restricted account owned
+// by the calling admin: merges everything that account already owned into
+// the admin's own data (so the admin sees it regardless of scope), then
+// scopes the account itself to the given groups. No password is touched.
+// Body: { email, allowedGroupIds: string[], permission?: 'read'|'write' }
+app.post('/admin/accounts/claim', authMiddleware, requireAdmin, async (req, res) => {
+  try {
+    const { email, allowedGroupIds, permission } = req.body || {};
+    if (typeof email !== 'string' || !email.trim()) {
+      return res.status(400).json({ ok: false, error: 'email required' });
+    }
+    if (!Array.isArray(allowedGroupIds) || allowedGroupIds.length === 0) {
+      return res.status(400).json({ ok: false, error: 'allowedGroupIds must be a non-empty array' });
+    }
+    const db = await getDb();
+    const targetUser = await findUserByEmail(db, email.trim());
+    if (!targetUser) return res.status(404).json({ ok: false, error: 'no account with that email' });
+    const oldUid = targetUser._id.toString();
+    if (oldUid === req.user.uid) {
+      return res.status(400).json({ ok: false, error: 'cannot claim your own account' });
+    }
+    // Merge everything the claimed account owned into the admin's pool first,
+    // so a groupId that belonged only to it is already valid for the check below.
+    await db.collection('projects').updateMany({ userId: oldUid }, { $set: { userId: req.user.uid } });
+    await db.collection('groups').updateMany({ userId: oldUid }, { $set: { userId: req.user.uid } });
+    await db.collection('readings').updateMany({ userId: oldUid }, { $set: { userId: req.user.uid } });
+    const ownedGroups = await db.collection('groups')
+      .find({ userId: req.user.uid, id: { $in: allowedGroupIds } })
+      .toArray();
+    if (ownedGroups.length !== allowedGroupIds.length) {
+      return res.status(400).json({ ok: false, error: 'one or more groupIds are invalid' });
+    }
+    await db.collection('users').updateOne(
+      { _id: targetUser._id },
+      { $set: {
+        role: 'restricted',
+        ownerUserId: req.user.uid,
+        allowedGroupIds,
+        permission: permission === 'write' ? 'write' : 'read',
+      } }
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
 // Update a restricted account's group access and/or permission.
 // Since authMiddleware re-fetches the user doc on every request, this takes
 // effect for that account on its very next API call.
