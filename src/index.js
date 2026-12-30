@@ -240,6 +240,7 @@ app.post('/projects', authMiddleware, async (req, res) => {
       displayTimeFromJson: body.displayTimeFromJson === true,
       jsonTimeFieldIndex: Number.isFinite(body.jsonTimeFieldIndex) ? Number(body.jsonTimeFieldIndex) : 1,
       jsonTimeKeyName: (typeof body.jsonTimeKeyName === 'string' && body.jsonTimeKeyName.trim().length) ? body.jsonTimeKeyName.trim() : null,
+      groupId: (typeof body.groupId === 'string' && body.groupId.trim().length) ? body.groupId.trim() : null,
       createdAt: body.createdAt ? new Date(body.createdAt) : new Date(),
       userId: req.user.uid,
       updatedAt: new Date(),
@@ -258,6 +259,52 @@ app.delete('/projects/:id', authMiddleware, async (req, res) => {
     if (!id) return res.status(400).json({ ok: false, error: 'id required' });
     const db = await getDb();
     const del = await db.collection('projects').deleteOne({ id, userId: req.user.uid });
+    res.json({ ok: true, deleted: del.deletedCount });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// List groups for current user
+app.get('/groups', authMiddleware, async (req, res) => {
+  try {
+    const db = await getDb();
+    const items = await db.collection('groups').find({ userId: req.user.uid }).limit(200).toArray();
+    res.json({ ok: true, items });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Upsert a group
+// Body: { id, name, createdAt? }
+app.post('/groups', authMiddleware, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const id = body.id;
+    if (typeof id !== 'string' || !id) return res.status(400).json({ ok: false, error: 'id required' });
+    const db = await getDb();
+    const doc = {
+      id,
+      name: typeof body.name === 'string' ? body.name : '',
+      createdAt: body.createdAt ? new Date(body.createdAt) : new Date(),
+      userId: req.user.uid,
+      updatedAt: new Date(),
+    };
+    await db.collection('groups').updateOne({ id, userId: req.user.uid }, { $set: doc }, { upsert: true });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Delete a group
+app.delete('/groups/:id', authMiddleware, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!id) return res.status(400).json({ ok: false, error: 'id required' });
+    const db = await getDb();
+    const del = await db.collection('groups').deleteOne({ id, userId: req.user.uid });
     res.json({ ok: true, deleted: del.deletedCount });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
