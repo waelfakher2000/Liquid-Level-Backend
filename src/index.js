@@ -451,6 +451,32 @@ app.post('/admin/accounts', authMiddleware, requireAdmin, async (req, res) => {
   }
 });
 
+// List accounts that signed up on their own and are not yet claimed by any
+// admin, so the admin can pick one to claim instead of typing an email blind.
+app.get('/admin/accounts/candidates', authMiddleware, requireAdmin, async (req, res) => {
+  try {
+    const db = await getDb();
+    const users = await db.collection('users')
+      .find({
+        _id: { $ne: new ObjectId(req.user.uid) },
+        role: { $nin: ['admin', 'restricted'] },
+      })
+      .project({ email: 1 })
+      .toArray();
+    const adminEmails = getAdminEmails();
+    const candidates = users.filter((u) => !adminEmails.includes((u.email || '').toLowerCase()));
+    const items = await Promise.all(candidates.map(async (u) => {
+      const uid = u._id.toString();
+      const groupCount = await db.collection('groups').countDocuments({ userId: uid });
+      const projectCount = await db.collection('projects').countDocuments({ userId: uid });
+      return { email: u.email, groupCount, projectCount };
+    }));
+    res.json({ ok: true, items });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
 // Look up the groups an existing account currently owns, so the admin can
 // pick which of ITS groups to keep access to before claiming it (the admin
 // may not own any groups of its own yet, e.g. right after promoting a fresh
