@@ -143,6 +143,12 @@ app.post('/register-device', authMiddleware, async (req, res) => {
     const { token, projectId } = req.body || {};
     if (typeof token !== 'string' || !token) return res.status(400).json({ ok: false, error: 'token required' });
     const db = await getDb();
+    // A device token belongs to whichever account is currently signed in on
+    // it. Drop any registration of this same token left behind by a
+    // different account that previously signed in on this device, so a
+    // shared/test phone never gets notifications for an account it's no
+    // longer logged into.
+    await db.collection('devices').deleteMany({ token, userId: { $ne: req.user.uid } });
     const doc = {
       token,
       projectId: typeof projectId === 'string' && projectId ? projectId : null,

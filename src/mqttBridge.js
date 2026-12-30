@@ -56,28 +56,47 @@ function parseNumberFromPayload(payload, opts) {
 async function upsertProjectsFromDb() {
   const db = await getDb();
   const projects = await db.collection('projects').find({ $or: [ { storeHistory: true }, { alertsEnabled: true } ] }).toArray();
-  return projects.map(p => ({
-    projectId: p.id,
-    projectName: p.name || '',
-    topic: p.topic,
-    broker: p.broker,
-    port: p.port || 1883,
-    username: p.username,
-    password: p.password,
-    storeHistory: p.storeHistory === true,
-    sensorType: p.sensorType,
-    multiplier: typeof p.multiplier === 'number' ? p.multiplier : 1,
-    offset: typeof p.offset === 'number' ? p.offset : 0,
-    tankType: p.tankType,
-    alertsEnabled: p.alertsEnabled === true,
-    alertLow: (typeof p.alertLow === 'number') ? p.alertLow : null,
-    alertHigh: (typeof p.alertHigh === 'number') ? p.alertHigh : null,
-    alertCooldownSec: Number.isFinite(p.alertCooldownSec) ? Number(p.alertCooldownSec) : 1800,
-    notifyOnRecover: p.notifyOnRecover === true,
-    alertHysteresisMeters: Number.isFinite(p.alertHysteresisMeters) ? Number(p.alertHysteresisMeters) : null,
-    noiseDeadbandMeters: Number.isFinite(p.noiseDeadbandMeters) ? Number(p.noiseDeadbandMeters) : null,
-    userId: p.userId || null,
-  }));
+  // A restricted account's projects are owned by its admin (they were merged in
+  // on claim), so notifying only the project's own userId would only ever
+  // reach the admin's devices -- the restricted account that actually views
+  // this project on their phone would never get alerted. Work out, per
+  // project, every account allowed to see it: the owner plus any restricted
+  // account whose allowedGroupIds covers this project's group.
+  const restrictedUsers = await db.collection('users')
+    .find({ role: 'restricted' }, { projection: { ownerUserId: 1, allowedGroupIds: 1 } })
+    .toArray();
+  return projects.map(p => {
+    const recipientUserIds = new Set();
+    if (p.userId) recipientUserIds.add(p.userId);
+    for (const u of restrictedUsers) {
+      if (u.ownerUserId === p.userId && Array.isArray(u.allowedGroupIds) && p.groupId && u.allowedGroupIds.includes(p.groupId)) {
+        recipientUserIds.add(u._id.toString());
+      }
+    }
+    return {
+      projectId: p.id,
+      projectName: p.name || '',
+      topic: p.topic,
+      broker: p.broker,
+      port: p.port || 1883,
+      username: p.username,
+      password: p.password,
+      storeHistory: p.storeHistory === true,
+      sensorType: p.sensorType,
+      multiplier: typeof p.multiplier === 'number' ? p.multiplier : 1,
+      offset: typeof p.offset === 'number' ? p.offset : 0,
+      tankType: p.tankType,
+      alertsEnabled: p.alertsEnabled === true,
+      alertLow: (typeof p.alertLow === 'number') ? p.alertLow : null,
+      alertHigh: (typeof p.alertHigh === 'number') ? p.alertHigh : null,
+      alertCooldownSec: Number.isFinite(p.alertCooldownSec) ? Number(p.alertCooldownSec) : 1800,
+      notifyOnRecover: p.notifyOnRecover === true,
+      alertHysteresisMeters: Number.isFinite(p.alertHysteresisMeters) ? Number(p.alertHysteresisMeters) : null,
+      noiseDeadbandMeters: Number.isFinite(p.noiseDeadbandMeters) ? Number(p.noiseDeadbandMeters) : null,
+      userId: p.userId || null,
+      recipientUserIds: Array.from(recipientUserIds),
+    };
+  });
 }
 
 export async function startBridge() {
@@ -169,7 +188,8 @@ export async function refreshBridgeProjects() {
               const shouldNotify = (crossedIntoAlert && cooledDown) || (recovered && subCfg.notifyOnRecover && cooledDown);
               if (shouldNotify && isFcmEnabled()) {
                 try {
-                  const deviceCursor = db.collection('devices').find({ userId: subCfg.userId, $or: [ { projectId }, { projectId: null } ] }, { projection: { _id: 0, token: 1 } });
+                  const recipientIds = (subCfg.recipientUserIds && subCfg.recipientUserIds.length) ? subCfg.recipientUserIds : [subCfg.userId];
+                  const deviceCursor = db.collection('devices').find({ userId: { $in: recipientIds }, $or: [ { projectId }, { projectId: null } ] }, { projection: { _id: 0, token: 1 } });
                   const devices = await deviceCursor.toArray();
                   const tokens = Array.from(new Set(devices.map(d => d.token).filter(Boolean)));
                   if (tokens.length) {
@@ -213,7 +233,8 @@ export async function refreshBridgeProjects() {
               const now = Date.now();
               if (!notifyUpdatesIntervalSec || (now - lastPush) > notifyUpdatesIntervalSec * 1000) {
                 try {
-                  const deviceCursor = db.collection('devices').find({ userId: subCfg.userId, $or: [ { projectId }, { projectId: null } ] }, { projection: { _id: 0, token: 1 } });
+                  const recipientIds = (subCfg.recipientUserIds && subCfg.recipientUserIds.length) ? subCfg.recipientUserIds : [subCfg.userId];
+                  const deviceCursor = db.collection('devices').find({ userId: { $in: recipientIds }, $or: [ { projectId }, { projectId: null } ] }, { projection: { _id: 0, token: 1 } });
                   const devices = await deviceCursor.toArray();
                   const tokens = Array.from(new Set(devices.map(d => d.token).filter(Boolean)));
                   if (tokens.length) {
@@ -252,7 +273,7 @@ export async function refreshBridgeProjects() {
     if (!entry) continue;
     if (!entry.topicToProjects.has(p.topic)) entry.topicToProjects.set(p.topic, new Set());
     entry.topicToProjects.get(p.topic).add(p.projectId);
-    currentSubs.set(p.projectId, { topic: p.topic, clientKey: cfg.key, sensorType: p.sensorType, multiplier: p.multiplier, offset: p.offset, tankType: p.tankType, alertsEnabled: p.alertsEnabled, alertLow: p.alertLow, alertHigh: p.alertHigh, alertCooldownSec: p.alertCooldownSec, notifyOnRecover: p.notifyOnRecover, alertHysteresisMeters: p.alertHysteresisMeters, noiseDeadbandMeters: p.noiseDeadbandMeters, projectName: p.projectName, storeHistory: p.storeHistory, userId: p.userId });
+    currentSubs.set(p.projectId, { topic: p.topic, clientKey: cfg.key, sensorType: p.sensorType, multiplier: p.multiplier, offset: p.offset, tankType: p.tankType, alertsEnabled: p.alertsEnabled, alertLow: p.alertLow, alertHigh: p.alertHigh, alertCooldownSec: p.alertCooldownSec, notifyOnRecover: p.notifyOnRecover, alertHysteresisMeters: p.alertHysteresisMeters, noiseDeadbandMeters: p.noiseDeadbandMeters, projectName: p.projectName, storeHistory: p.storeHistory, userId: p.userId, recipientUserIds: p.recipientUserIds });
     // Ensure client subscribed to topic only once per topic
     try {
       if (!entry.subscribedTopics) entry.subscribedTopics = new Set();
