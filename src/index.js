@@ -3,6 +3,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
+import { ObjectId } from 'mongodb';
 import { getDb, initDb } from './db.js';
 import { startBridge, refreshBridgeProjects } from './mqttBridge.js';
 import { initFcm } from './fcm.js';
@@ -11,7 +12,8 @@ dotenv.config();
 
 const app = express();
 app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
-app.use(express.json());
+// Raised from the default 100kb so project/group photos (base64) fit in the body.
+app.use(express.json({ limit: '3mb' }));
 
 // --- Auth Helpers ---
 function getJwtSecret() {
@@ -29,17 +31,54 @@ function issueToken(user) {
   return jwt.sign(payload, getJwtSecret(), { expiresIn: '30d' });
 }
 
+function getAdminEmails() {
+  return (process.env.ADMIN_EMAILS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+// Re-fetches the user doc on every request (instead of trusting only the JWT
+// payload) so an admin's change to role/permission/allowedGroupIds takes
+// effect on the account's very next request, with no re-login needed.
 async function authMiddleware(req, res, next) {
   try {
     const auth = req.headers.authorization || '';
     if (!auth.startsWith('Bearer ')) return res.status(401).json({ ok: false, error: 'missing bearer token' });
     const token = auth.substring(7);
     const decoded = jwt.verify(token, getJwtSecret());
-    req.user = decoded; // { uid, email }
+    const db = await getDb();
+    let userDoc;
+    try {
+      userDoc = await db.collection('users').findOne({ _id: new ObjectId(decoded.uid) });
+    } catch {
+      userDoc = null;
+    }
+    if (!userDoc) return res.status(401).json({ ok: false, error: 'user not found' });
+    const isAdmin = userDoc.role === 'admin' || getAdminEmails().includes(userDoc.email);
+    req.user = {
+      uid: decoded.uid,
+      email: userDoc.email,
+      role: isAdmin ? 'admin' : (userDoc.role === 'restricted' ? 'restricted' : 'user'),
+      permission: userDoc.permission === 'write' ? 'write' : 'read',
+      allowedGroupIds: Array.isArray(userDoc.allowedGroupIds) ? userDoc.allowedGroupIds : [],
+      ownerUserId: typeof userDoc.ownerUserId === 'string' ? userDoc.ownerUserId : null,
+    };
     return next();
   } catch (e) {
     return res.status(401).json({ ok: false, error: 'invalid token' });
   }
+}
+
+function requireAdmin(req, res, next) {
+  if (req.user?.role !== 'admin') return res.status(403).json({ ok: false, error: 'admin access required' });
+  return next();
+}
+
+// The userId whose data an account should read/write: its own uid, unless it's
+// a restricted account, in which case it's the admin account it was created under.
+function dataOwnerId(user) {
+  return user.role === 'restricted' && user.ownerUserId ? user.ownerUserId : user.uid;
 }
 
 // --- Auth Routes ---
@@ -83,7 +122,16 @@ app.post('/login', async (req, res) => {
 // Simple token validation & user info
 app.get('/me', authMiddleware, async (req, res) => {
   try {
-    res.json({ ok: true, user: { id: req.user.uid, email: req.user.email } });
+    res.json({
+      ok: true,
+      user: {
+        id: req.user.uid,
+        email: req.user.email,
+        role: req.user.role,
+        permission: req.user.permission,
+        allowedGroupIds: req.user.allowedGroupIds,
+      },
+    });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
@@ -168,7 +216,10 @@ app.get('/ping', (req, res) => {
 app.get('/projects', authMiddleware, async (req, res) => {
   try {
     const db = await getDb();
-    const items = await db.collection('projects').find({ userId: req.user.uid }).limit(200).toArray();
+    const filter = req.user.role === 'restricted'
+      ? { userId: dataOwnerId(req.user), groupId: { $in: req.user.allowedGroupIds } }
+      : { userId: req.user.uid };
+    const items = await db.collection('projects').find(filter).limit(200).toArray();
     res.json({ ok: true, items });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
@@ -190,6 +241,18 @@ app.post('/projects', authMiddleware, async (req, res) => {
     const id = body.id;
     if (typeof id !== 'string' || !id) return res.status(400).json({ ok: false, error: 'id required' });
     const db = await getDb();
+    const ownerId = dataOwnerId(req.user);
+    if (req.user.role === 'restricted') {
+      if (req.user.permission !== 'write') return res.status(403).json({ ok: false, error: 'read-only account' });
+      const groupId = typeof body.groupId === 'string' ? body.groupId.trim() : '';
+      if (!groupId || !req.user.allowedGroupIds.includes(groupId)) {
+        return res.status(403).json({ ok: false, error: 'groupId must be one of your allowed groups' });
+      }
+      const existing = await db.collection('projects').findOne({ id, userId: ownerId });
+      if (existing && !req.user.allowedGroupIds.includes(existing.groupId)) {
+        return res.status(403).json({ ok: false, error: 'not allowed to modify this project' });
+      }
+    }
     const doc = {
       id,
       name: body.name || '',
@@ -241,11 +304,12 @@ app.post('/projects', authMiddleware, async (req, res) => {
       jsonTimeFieldIndex: Number.isFinite(body.jsonTimeFieldIndex) ? Number(body.jsonTimeFieldIndex) : 1,
       jsonTimeKeyName: (typeof body.jsonTimeKeyName === 'string' && body.jsonTimeKeyName.trim().length) ? body.jsonTimeKeyName.trim() : null,
       groupId: (typeof body.groupId === 'string' && body.groupId.trim().length) ? body.groupId.trim() : null,
+      photoBase64: (typeof body.photoBase64 === 'string' && body.photoBase64.length) ? body.photoBase64 : null,
       createdAt: body.createdAt ? new Date(body.createdAt) : new Date(),
-      userId: req.user.uid,
+      userId: ownerId,
       updatedAt: new Date(),
     };
-    await db.collection('projects').updateOne({ id, userId: req.user.uid }, { $set: doc }, { upsert: true });
+    await db.collection('projects').updateOne({ id, userId: ownerId }, { $set: doc }, { upsert: true });
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
@@ -258,7 +322,15 @@ app.delete('/projects/:id', authMiddleware, async (req, res) => {
     const { id } = req.params;
     if (!id) return res.status(400).json({ ok: false, error: 'id required' });
     const db = await getDb();
-    const del = await db.collection('projects').deleteOne({ id, userId: req.user.uid });
+    const ownerId = dataOwnerId(req.user);
+    if (req.user.role === 'restricted') {
+      if (req.user.permission !== 'write') return res.status(403).json({ ok: false, error: 'read-only account' });
+      const existing = await db.collection('projects').findOne({ id, userId: ownerId });
+      if (existing && !req.user.allowedGroupIds.includes(existing.groupId)) {
+        return res.status(403).json({ ok: false, error: 'not allowed to delete this project' });
+      }
+    }
+    const del = await db.collection('projects').deleteOne({ id, userId: ownerId });
     res.json({ ok: true, deleted: del.deletedCount });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
@@ -269,7 +341,10 @@ app.delete('/projects/:id', authMiddleware, async (req, res) => {
 app.get('/groups', authMiddleware, async (req, res) => {
   try {
     const db = await getDb();
-    const items = await db.collection('groups').find({ userId: req.user.uid }).limit(200).toArray();
+    const filter = req.user.role === 'restricted'
+      ? { userId: dataOwnerId(req.user), id: { $in: req.user.allowedGroupIds } }
+      : { userId: req.user.uid };
+    const items = await db.collection('groups').find(filter).limit(200).toArray();
     res.json({ ok: true, items });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
@@ -277,9 +352,12 @@ app.get('/groups', authMiddleware, async (req, res) => {
 });
 
 // Upsert a group
-// Body: { id, name, createdAt? }
+// Body: { id, name, photoBase64?, createdAt? }
+// Group management is admin/owner-only: restricted accounts can manage the
+// projects inside their assigned group(s), but not the group itself.
 app.post('/groups', authMiddleware, async (req, res) => {
   try {
+    if (req.user.role === 'restricted') return res.status(403).json({ ok: false, error: 'admin access required' });
     const body = req.body || {};
     const id = body.id;
     if (typeof id !== 'string' || !id) return res.status(400).json({ ok: false, error: 'id required' });
@@ -287,6 +365,7 @@ app.post('/groups', authMiddleware, async (req, res) => {
     const doc = {
       id,
       name: typeof body.name === 'string' ? body.name : '',
+      photoBase64: (typeof body.photoBase64 === 'string' && body.photoBase64.length) ? body.photoBase64 : null,
       createdAt: body.createdAt ? new Date(body.createdAt) : new Date(),
       userId: req.user.uid,
       updatedAt: new Date(),
@@ -301,10 +380,129 @@ app.post('/groups', authMiddleware, async (req, res) => {
 // Delete a group
 app.delete('/groups/:id', authMiddleware, async (req, res) => {
   try {
+    if (req.user.role === 'restricted') return res.status(403).json({ ok: false, error: 'admin access required' });
     const { id } = req.params;
     if (!id) return res.status(400).json({ ok: false, error: 'id required' });
     const db = await getDb();
     const del = await db.collection('groups').deleteOne({ id, userId: req.user.uid });
+    res.json({ ok: true, deleted: del.deletedCount });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// --- Admin: manage restricted (group-scoped) accounts ---
+// List restricted accounts created by this admin
+app.get('/admin/accounts', authMiddleware, requireAdmin, async (req, res) => {
+  try {
+    const db = await getDb();
+    const items = await db.collection('users')
+      .find({ role: 'restricted', ownerUserId: req.user.uid })
+      .toArray();
+    res.json({
+      ok: true,
+      items: items.map((u) => ({
+        id: u._id.toString(),
+        email: u.email,
+        allowedGroupIds: Array.isArray(u.allowedGroupIds) ? u.allowedGroupIds : [],
+        permission: u.permission === 'write' ? 'write' : 'read',
+        createdAt: u.createdAt,
+      })),
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Create a restricted account scoped to one or more of the admin's groups
+// Body: { email, password, allowedGroupIds: string[], permission?: 'read'|'write' }
+app.post('/admin/accounts', authMiddleware, requireAdmin, async (req, res) => {
+  try {
+    const { email, password, allowedGroupIds, permission } = req.body || {};
+    if (!email || !password || password.length < 6) {
+      return res.status(400).json({ ok: false, error: 'email and password (min 6 chars) required' });
+    }
+    if (!Array.isArray(allowedGroupIds) || allowedGroupIds.length === 0) {
+      return res.status(400).json({ ok: false, error: 'allowedGroupIds must be a non-empty array' });
+    }
+    const db = await getDb();
+    const existing = await findUserByEmail(db, email);
+    if (existing) return res.status(409).json({ ok: false, error: 'email already exists' });
+    const ownedGroups = await db.collection('groups')
+      .find({ userId: req.user.uid, id: { $in: allowedGroupIds } })
+      .toArray();
+    if (ownedGroups.length !== allowedGroupIds.length) {
+      return res.status(400).json({ ok: false, error: 'one or more groupIds are invalid' });
+    }
+    const passwordHash = await bcrypt.hash(password, 10);
+    const userDoc = {
+      email: email.toLowerCase(),
+      passwordHash,
+      role: 'restricted',
+      ownerUserId: req.user.uid,
+      allowedGroupIds,
+      permission: permission === 'write' ? 'write' : 'read',
+      createdAt: new Date(),
+    };
+    const insertRes = await db.collection('users').insertOne(userDoc);
+    res.json({ ok: true, id: insertRes.insertedId.toString() });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Update a restricted account's group access and/or permission.
+// Since authMiddleware re-fetches the user doc on every request, this takes
+// effect for that account on its very next API call.
+// Body: { allowedGroupIds?: string[], permission?: 'read'|'write' }
+app.patch('/admin/accounts/:id', authMiddleware, requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    let targetId;
+    try {
+      targetId = new ObjectId(id);
+    } catch {
+      return res.status(400).json({ ok: false, error: 'invalid id' });
+    }
+    const { allowedGroupIds, permission } = req.body || {};
+    const db = await getDb();
+    const target = await db.collection('users').findOne({ _id: targetId, role: 'restricted', ownerUserId: req.user.uid });
+    if (!target) return res.status(404).json({ ok: false, error: 'account not found' });
+    const update = {};
+    if (Array.isArray(allowedGroupIds)) {
+      const ownedGroups = await db.collection('groups')
+        .find({ userId: req.user.uid, id: { $in: allowedGroupIds } })
+        .toArray();
+      if (ownedGroups.length !== allowedGroupIds.length) {
+        return res.status(400).json({ ok: false, error: 'one or more groupIds are invalid' });
+      }
+      update.allowedGroupIds = allowedGroupIds;
+    }
+    if (permission === 'read' || permission === 'write') {
+      update.permission = permission;
+    }
+    if (Object.keys(update).length === 0) {
+      return res.status(400).json({ ok: false, error: 'nothing to update' });
+    }
+    await db.collection('users').updateOne({ _id: target._id }, { $set: update });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Revoke (delete) a restricted account
+app.delete('/admin/accounts/:id', authMiddleware, requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    let targetId;
+    try {
+      targetId = new ObjectId(id);
+    } catch {
+      return res.status(400).json({ ok: false, error: 'invalid id' });
+    }
+    const db = await getDb();
+    const del = await db.collection('users').deleteOne({ _id: targetId, role: 'restricted', ownerUserId: req.user.uid });
     res.json({ ok: true, deleted: del.deletedCount });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
@@ -317,8 +515,16 @@ app.post('/readings', authMiddleware, async (req, res) => {
   try {
     const { projectId, levelMeters, percent, liquidLiters, totalLiters, ts } = req.body || {};
     if (typeof projectId !== 'string' || !projectId) return res.status(400).json({ ok: false, error: 'projectId required' });
-    const now = new Date(ts || Date.now());
     const db = await getDb();
+    const ownerId = dataOwnerId(req.user);
+    if (req.user.role === 'restricted') {
+      if (req.user.permission !== 'write') return res.status(403).json({ ok: false, error: 'read-only account' });
+      const project = await db.collection('projects').findOne({ id: projectId, userId: ownerId });
+      if (!project || !req.user.allowedGroupIds.includes(project.groupId)) {
+        return res.status(403).json({ ok: false, error: 'not allowed to post readings for this project' });
+      }
+    }
+    const now = new Date(ts || Date.now());
     const doc = {
       projectId,
       levelMeters: Number(levelMeters ?? 0),
@@ -326,7 +532,7 @@ app.post('/readings', authMiddleware, async (req, res) => {
       liquidLiters: Number(liquidLiters ?? 0),
       totalLiters: Number(totalLiters ?? 0),
       ts: now,
-      userId: req.user.uid,
+      userId: ownerId,
     };
     await db.collection('readings').insertOne(doc);
     res.json({ ok: true });
@@ -342,7 +548,14 @@ app.get('/readings', authMiddleware, async (req, res) => {
     const { projectId, from, to, limit } = req.query;
     if (typeof projectId !== 'string' || !projectId) return res.status(400).json({ ok: false, error: 'projectId required' });
     const db = await getDb();
-    const q = { projectId, userId: req.user.uid };
+    const ownerId = dataOwnerId(req.user);
+    if (req.user.role === 'restricted') {
+      const project = await db.collection('projects').findOne({ id: projectId, userId: ownerId });
+      if (!project || !req.user.allowedGroupIds.includes(project.groupId)) {
+        return res.status(403).json({ ok: false, error: 'not allowed to view readings for this project' });
+      }
+    }
+    const q = { projectId, userId: ownerId };
     if (from || to) {
       q.ts = {};
       if (from) q.ts.$gte = new Date(from);
